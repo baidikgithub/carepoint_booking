@@ -1,0 +1,122 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  backend-tests:
+    name: Backend tests (pytest)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: carepoint_booking/backend
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.10", "3.12"]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: pip
+          cache-dependency-path: carepoint_booking/backend/requirements.txt
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      # tests/conftest.py sets its own SQLite DATABASE_URL, JWT_SECRET, admin and SERVICES values.
+      - name: Run tests
+        run: python -m pytest -q
+
+  backend-migrations:
+    name: Alembic migrations (PostgreSQL)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: carepoint_booking/backend
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_DB: bookingdb
+          POSTGRES_USER: booking
+          POSTGRES_PASSWORD: ci-password
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U booking -d bookingdb"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+    env:
+      # CI-only values; nothing here is a real secret.
+      DATABASE_URL: postgresql+psycopg://booking:ci-password@localhost:5432/bookingdb
+      JWT_SECRET: ci-only-jwt-secret-not-used-anywhere-real-0123456789
+      SERVICES: General consultation,Dental check-up
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: carepoint_booking/backend/requirements.txt
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Upgrade to head
+        run: python -m alembic upgrade head
+
+      - name: Downgrade to base and upgrade again (checks downgrade paths)
+        run: |
+          python -m alembic downgrade base
+          python -m alembic upgrade head
+
+  frontend-build:
+    name: Frontend build (Vite)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: carepoint_booking/frontend
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: npm
+          cache-dependency-path: carepoint_booking/frontend/package-lock.json
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build
+        env:
+          VITE_API_URL: http://localhost:8000/api
+          VITE_APP_NAME: CarePoint
+          VITE_APP_TAGLINE: Appointment booking portal
+        run: npm run build
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: frontend-dist
+          path: carepoint_booking/frontend/dist
+          retention-days: 7
